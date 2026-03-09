@@ -19,6 +19,8 @@ import queue
 import datetime
 import sys
 import os
+from src.audio_processor import AudioProcessor
+from src.s3_bucket import S3Bucket
 
 # ===============================
 # CONFIGURATION
@@ -28,7 +30,8 @@ MODE = "input"       # choose: "loopback"  or  "input"
 DURATION = 10           # seconds to record (None = until Ctrl+C)
 SAMPLERATE = 44100      # 48000 or 44100 are safe choices
 CHANNELS = 1            # converter/loopback usually mono
-SAVE_FILE = f"capture_{MODE}_{datetime.datetime.now():%Y%m%d_%H%M%S}.wav"
+TEMP_DIR = os.getenv("AUDIO_TEMP_DIR")
+FILE_NAME = "capture_{mode}_{timestamp:%Y%m%d_%H%M%S}.wav"
 
 # ===============================
 # INTERNAL SETUP
@@ -36,27 +39,15 @@ SAVE_FILE = f"capture_{MODE}_{datetime.datetime.now():%Y%m%d_%H%M%S}.wav"
 
 q = queue.Queue()
 
-class DeviceConnection(object):
-    def __init__(self):
-        pass
+class Call(object):
+    session_id = "test_session"
 
-class PhoneCall(object):
-    def __init__(self):
-        pass
+    def __init__(self, device_index):
+        self.device_index = device_index
+        self.file_name = None
+        self.s3 = S3Bucket(self)
+        self.processor = AudioProcessor(self)
 
-class AudioRecorder(object):
-    FILE_NAME = "capture_{mode}_{timestamp:%Y%m%d_%H%M%S}.wav"
-    TEMP_DIR = os.getenv("AUDIO_TEMP_DIR")
-
-    def __init__(self):
-        pass
-
-    def get_file_name(self):
-        return self.FILE_NAME.format(
-            mode=MODE,
-            timestamp=datetime.datetime.now()
-        )
-    
     def audio_callback(self, indata, frames, t, status):
         if status:
             print("Status:", status)
@@ -65,6 +56,63 @@ class AudioRecorder(object):
         volume = np.linalg.norm(indata) / np.sqrt(len(indata))
         print(f"\r🎧 Loudness: {volume:.5f}", end="", flush=True)
 
+    def get_file_name(self):
+        return FILE_NAME.format(
+            mode=MODE,
+            timestamp=datetime.datetime.now()
+        )
+    
+    @property
+    def file_path(self):
+        if not self.file_name:
+            raise ValueError("File name not set. Call record() first.")
+        return os.path.join(TEMP_DIR, self.file_name)
+    
+    def update_call_metadata(self, metadata):
+        pass
+
+    def record(self):
+        frames = []
+        print(f"\n🎧 Starting {MODE} capture... Press Ctrl+C to stop early.\n")
+
+        with sd.InputStream(
+            samplerate=SAMPLERATE,
+            channels=CHANNELS,
+            dtype="float32",
+            callback=self.audio_callback,
+            device=self.device_index,
+            blocksize=2048,
+        ):
+            try:
+                if DURATION is None:
+                    while True:
+                        frames.append(q.get())
+                else:
+                    for _ in range(int(DURATION * SAMPLERATE / 2048)):
+                        frames.append(q.get())
+            except KeyboardInterrupt:
+                print("⏹️ Stopped by user.")
+
+        # Write out recorded audio
+        data = np.concatenate(frames, axis=0)
+        
+        self.file_name = self.get_file_name()
+
+        sf.write(self.file_path, data, SAMPLERATE)
+        logging.info(f"✅ Saved {len(data)/SAMPLERATE:.2f}s to '{self.file_name}'")
+        return self.file_name
+
+    def finalize(self):
+        bucket_path, signed_url = self.s3.upload_audio_file()
+        self.processor.diarize_audio(signed_url)
+
+
+
+
+class AudioRecorder(object):
+
+    def __init__(self):
+        pass
 
     def find_loopback_device(self):
         """Locate the first WASAPI loopback input device automatically."""
@@ -84,7 +132,6 @@ class AudioRecorder(object):
         logging.error("❌ No loopback device found. Enable 'Stereo Mix' or a virtual cable in sound settings.")
         sys.exit(1)
 
-
     def find_input_device(self, name_hint=None):
         """Optionally find an input by partial name match."""
         devices = sd.query_devices()
@@ -103,36 +150,10 @@ class AudioRecorder(object):
         logging.error(f"❌ Could not find device matching '{name_hint}'.")
         sys.exit(1)
 
-    def capture_audio(self, device_index):
-        frames = []
-        print(f"\n🎧 Starting {MODE} capture... Press Ctrl+C to stop early.\n")
-
-        with sd.InputStream(
-            samplerate=SAMPLERATE,
-            channels=CHANNELS,
-            dtype="float32",
-            callback=self.audio_callback,
-            device=device_index,
-            blocksize=2048,
-        ):
-            try:
-                if DURATION is None:
-                    while True:
-                        frames.append(q.get())
-                else:
-                    for _ in range(int(DURATION * SAMPLERATE / 2048)):
-                        frames.append(q.get())
-            except KeyboardInterrupt:
-                print("⏹️ Stopped by user.")
-
-        # Write out recorded audio
-        data = np.concatenate(frames, axis=0)
-        
-        file_name = self.get_file_name()
-
-        sf.write(f"{self.TEMP_DIR}/{file_name}", data, SAMPLERATE)
-        logging.info(f"✅ Saved {len(data)/SAMPLERATE:.2f}s to '{file_name}'")
-        return file_name
+    def start_capture(self, device_index):
+        call = Call(device_index)
+        call.record()
+        call.finalize()
         
 
 
