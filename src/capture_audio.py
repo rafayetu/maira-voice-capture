@@ -9,110 +9,32 @@ Record either:
 
 It saves high‑quality WAV files and prints live loudness for feedback.
 """
-
-import logging
-
-import sounddevice as sd
-import soundfile as sf
-import numpy as np
-import queue
-import datetime
-import sys
 import os
-from src.audio_processor import AudioProcessor
-from src.s3_bucket import S3Bucket
+import sys
+import logging
+import threading
+import tkinter as tk
+import soundfile as sf
+import sounddevice as sd
 
-# ===============================
-# CONFIGURATION
-# ===============================
+from src.call import Call
+from src.base import Base
 
-MODE = "input"       # choose: "loopback"  or  "input"
-DURATION = 10           # seconds to record (None = until Ctrl+C)
-SAMPLERATE = 44100      # 48000 or 44100 are safe choices
-CHANNELS = 1            # converter/loopback usually mono
-TEMP_DIR = os.getenv("AUDIO_TEMP_DIR")
-FILE_NAME = "capture_{mode}_{timestamp:%Y%m%d_%H%M%S}.wav"
+
+
 
 # ===============================
 # INTERNAL SETUP
 # ===============================
 
-q = queue.Queue()
-
-class Call(object):
-    session_id = "test_session"
-
-    def __init__(self, device_index):
-        self.device_index = device_index
-        self.file_name = None
-        self.s3 = S3Bucket(self)
-        self.processor = AudioProcessor(self)
-
-    def audio_callback(self, indata, frames, t, status):
-        if status:
-            print("Status:", status)
-        q.put(indata.copy())
-        # Live feedback
-        volume = np.linalg.norm(indata) / np.sqrt(len(indata))
-        print(f"\r🎧 Loudness: {volume:.5f}", end="", flush=True)
-
-    def get_file_name(self):
-        return FILE_NAME.format(
-            mode=MODE,
-            timestamp=datetime.datetime.now()
-        )
-    
-    @property
-    def file_path(self):
-        if not self.file_name:
-            raise ValueError("File name not set. Call record() first.")
-        return os.path.join(TEMP_DIR, self.file_name)
-    
-    def update_call_metadata(self, metadata):
-        pass
-
-    def record(self):
-        frames = []
-        print(f"\n🎧 Starting {MODE} capture... Press Ctrl+C to stop early.\n")
-
-        with sd.InputStream(
-            samplerate=SAMPLERATE,
-            channels=CHANNELS,
-            dtype="float32",
-            callback=self.audio_callback,
-            device=self.device_index,
-            blocksize=2048,
-        ):
-            try:
-                if DURATION is None:
-                    while True:
-                        frames.append(q.get())
-                else:
-                    for _ in range(int(DURATION * SAMPLERATE / 2048)):
-                        frames.append(q.get())
-            except KeyboardInterrupt:
-                print("⏹️ Stopped by user.")
-
-        # Write out recorded audio
-        data = np.concatenate(frames, axis=0)
-        
-        self.file_name = self.get_file_name()
-
-        sf.write(self.file_path, data, SAMPLERATE)
-        logging.info(f"✅ Saved {len(data)/SAMPLERATE:.2f}s to '{self.file_name}'")
-        return self.file_name
-
-    def finalize(self):
-        bucket_path, signed_url = self.s3.upload_audio_file()
-        self.processor.diarize_audio(signed_url)
-
-
-
-
-class AudioRecorder(object):
-
+class AudioRecorder(Base):
+    TEST_AUDIO_FILE = os.getenv("TEST_AUDIO_FILE")
+ 
     def __init__(self):
-        pass
+        self.call = None
+        self.test_audio_thread = None
+        self.recording_thread = None
+
 
     def find_loopback_device(self):
         """Locate the first WASAPI loopback input device automatically."""
@@ -150,32 +72,50 @@ class AudioRecorder(object):
         logging.error(f"❌ Could not find device matching '{name_hint}'.")
         sys.exit(1)
 
-    def start_capture(self, device_index):
-        call = Call(device_index)
-        call.record()
-        call.finalize()
+    def start_call(self, device_index):
+        # call = Call(device_index)
+        # call.record()
+        # call.finalize()
+        """Start the call/recording in a background thread."""
+        if self.recording_thread and self.recording_thread.is_alive():
+            print("Recording already in progress.")
+            return
+        self.call = Call(device_index)
+        self.recording_thread = threading.Thread(target=self._run_call, daemon=True)
+        self.recording_thread.start()
+
+    def _play_sample_audio(self):
+        logging.info("🎵 Playing sample audio for testing...")
+
+        sample_file = self.TEST_AUDIO_FILE
+        if os.path.exists(sample_file):
+            data, fs = sf.read(sample_file, dtype="float32")
+            sd.play(data, fs)
+            sd.wait()
+        else:
+            logging.warning(f"Sample audio file '{sample_file}' not found. Skipping playback.")
+
+    def _run_call(self):
+        """Internal method to run record and finalize."""
+        if self.is_test_mode:
+            self.test_audio_thread = threading.Thread(target=self._play_sample_audio, daemon=True)
+            self.test_audio_thread.start()
+
+        self.call.record()
+        self.call.finalize()
+
+    def stop_call(self):
+        """Stop the ongoing call/recording."""
+        if self.test_audio_thread and self.test_audio_thread.is_alive():
+            logging.info("⏹️ Stopping test audio playback...")
+            sd.stop()  # Interrupt any ongoing audio playback
+            self.test_audio_thread.join(timeout=5)  # Wait up to 5s for thread to finish
+
+        if self.call:
+            logging.info("⏹️ Stopping call recording...")
+            self.call.stop()
         
+        if self.recording_thread:
+            self.recording_thread.join(timeout=5)  # Wait up to 5s for thread to finish
 
 
-class APIConnection(object):
-    def __init__(self):
-        pass
-
-def main():
-    ar = AudioRecorder()
-
-    if MODE == "loopback":
-        device_index = ar.find_loopback_device()
-    elif MODE == "input":
-        # Provide name if you already know it, e.g., "USB Audio Device"
-        device_index = ar.find_input_device(name_hint=None)
-    else:
-        print("MODE must be 'loopback' or 'input'.")
-        sys.exit(1)
-
-    ar.capture_audio(device_index)
-
-
-
-if __name__ == "__main__":
-    main()

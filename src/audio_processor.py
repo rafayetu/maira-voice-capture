@@ -3,19 +3,17 @@
 import json
 import logging
 
-from src.base import Base
 from src.chorus_request_manager import ChorusRequestManager
 
 
-class AudioProcessor(Base):
+class AudioProcessor(object):
     def __init__(self, call: "capture_audio.Call"):
         self.call = call
         self.chorus = ChorusRequestManager()
 
     def diarize_audio(self, audio_path):
         # Placeholder for diarization logic using Chorus API
-        if self.is_test_env:
-            audio_path = ".tmp/test_conversation.wav"
+        audio_path = self.call.file_path
 
         result_dict = self.chorus.process_sync(
             audio_path=audio_path,
